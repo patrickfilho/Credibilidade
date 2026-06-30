@@ -1,0 +1,1005 @@
+---
+title: "Laboratório 2 — Credibilidade Atuarial e Modelagem Bayesiana de Mortalidade"
+author: "Daniel Juliace e Patrick Oliveira"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r setup}
+#| label: setup
+#| include: true
+
+library(tidyverse)
+library(dplyr)
+library(ggplot2)
+library(plotly)
+library(scales)
+require(gridExtra)
+library(knitr)
+library(rmarkdown)
+library(reshape2)
+library(rstan)
+library(bayesplot)
+
+options(mc.cores = parallel::detectCores())
+rstan_options(auto_write = TRUE)
+
+dir_outputs <- "outputs_overleaf"
+if (!dir.exists(dir_outputs)) dir.create(dir_outputs, recursive = TRUE)
+
+GG_WIDTH  <- 7
+GG_HEIGHT <- 4.5
+GG_DPI    <- 300
+
+tema_lab <- theme_bw(base_size = 12) +
+  theme(
+    plot.title      = element_text(face = "bold", size = 13),
+    plot.subtitle   = element_text(size = 10, color = "grey30"),
+    legend.title    = element_blank(),
+    legend.position = "bottom"
+  )
+theme_set(tema_lab)
+
+paleta_anos     <- c("2012" = "green4", "2013" = "tomato", "2014" = "steelblue")
+paleta_faixas   <- c("[0-18)" = "grey49", "[18-40)" = "steelblue", "[40-60)" = "green4",
+                     "[60-80)" = "orange2", "80+" = "tomato")
+paleta_clusters <- c("Baixo Risco" = "#1B9E77", "Risco Moderado" = "#D95F02", "Alto Risco" = "#7570B3")
+paleta_tabuas   <- c("Observado" = "black", "AT-2000 (m)" = "#D62728", "BR-EMS 2021 sb (m)" = "#2CA02C")
+
+exportar_tabela_latex <- function(tabela_kable, nome_arquivo) {
+  writeLines(tabela_kable, file.path(dir_outputs, nome_arquivo))
+  invisible(tabela_kable)
+}
+
+exportar_e_interagir <- function(grafico_gg, nome_arquivo, width = GG_WIDTH, height = GG_HEIGHT) {
+  ggsave(file.path(dir_outputs, nome_arquivo), grafico_gg,
+         width = width, height = height, dpi = GG_DPI)
+  ggplotly(grafico_gg) %>%
+    layout(hoverlabel = list(bgcolor = "white"), legend = list(orientation = "h", y = -0.2))
+}
+```
+
+# 1. Análise Exploratória de Dados (EDA)
+
+## 1.1 Leitura da base de exposição e óbitos
+
+```{r leitura-dados}
+#| label: leitura-dados
+
+fundo <- read.csv("dadosfundopensao.csv", header = TRUE, sep = ";")
+dim(fundo)
+head(fundo, 10)
+```
+
+```{r formato-longo}
+#| label: formato-longo
+
+fundo_long <- data.frame(
+  idade    = rep(fundo[, 1], 3),
+  expostos = c(fundo[, 2], fundo[, 4], fundo[, 6]),
+  obitos   = c(fundo[, 3], fundo[, 5], fundo[, 7]),
+  ano      = rep(c("2012", "2013", "2014"), each = nrow(fundo))
+)
+
+head(fundo_long, 10)
+```
+
+## 1.2 Volume total de exposição e óbitos por ano
+
+```{r resumo-anual}
+#| label: tbl-resumo-anual
+
+resumo_anual <- fundo_long %>%
+  group_by(ano) %>%
+  summarise(total_expostos = sum(expostos), total_obitos = sum(obitos), .groups = "drop") %>%
+  mutate(qx_bruto = total_obitos / total_expostos)
+
+kable(resumo_anual, digits = c(0, 0, 0, 6),
+      col.names = c("Ano", "Total de Expostos", "Total de Óbitos", "Taxa Bruta de Mortalidade"),
+      caption = "Volume total de exposição e óbitos por ano (toda a carteira)")
+```
+
+## 1.3 Perfil etário da exposição
+
+```{r grafico-exposicao}
+#| label: fig-exposicao
+
+p_exposicao <- ggplot(fundo_long, aes(x = idade, y = expostos, color = ano)) +
+  geom_line(linewidth = 1) +
+  labs(title = "Distribuição Etária da Exposição por Ano", x = "Idade", y = "Expostos") +
+  scale_color_manual(values = paleta_anos)
+
+exportar_e_interagir(p_exposicao, "01_grafico_exposicao_por_idade.png")
+```
+
+## 1.4 Perfil etário dos óbitos
+
+```{r grafico-obitos}
+#| label: fig-obitos
+
+p_obitos <- ggplot(fundo_long, aes(x = idade, y = obitos, color = ano)) +
+  geom_line(linewidth = 1) +
+  labs(title = "Distribuição Etária dos Óbitos por Ano", x = "Idade", y = "Óbitos") +
+  scale_color_manual(values = paleta_anos)
+
+exportar_e_interagir(p_obitos, "02_grafico_obitos_por_idade.png")
+```
+
+## 1.5 Log-taxa de mortalidade por idade
+
+```{r log-taxa}
+#| label: fig-log-taxa
+
+fundo_long <- fundo_long %>%
+  mutate(log_taxa = log(obitos / expostos))
+
+p_log_taxa <- ggplot(fundo_long, aes(x = idade, y = log_taxa, color = ano)) +
+  geom_line(linewidth = 1) +
+  labs(title = "Log-Taxa de Mortalidade por Ano", x = "Idade", y = "log(taxa)") +
+  scale_color_manual(values = paleta_anos)
+
+exportar_e_interagir(p_log_taxa, "03_grafico_log_taxa_por_ano.png")
+```
+
+## 1.6 Óbitos e exposição totais por idade (2012-2014 agregados)
+
+```{r totais-por-idade}
+#| label: fig-totais-facet
+
+totais_idade <- fundo_long %>%
+  group_by(idade) %>%
+  summarise(total_obitos = sum(obitos), total_expostos = sum(expostos), .groups = "drop") %>%
+  mutate(qx_agregado = total_obitos / total_expostos)
+
+kable(head(totais_idade, 10), digits = c(0, 0, 0, 6),
+      col.names = c("Idade", "Total de Óbitos", "Total de Expostos", "qx Agregado"),
+      caption = "Exposição e óbitos totais por idade (2012-2014 agregados) — primeiras observações")
+
+totais_long <- totais_idade %>%
+  pivot_longer(cols = c(total_obitos, total_expostos), names_to = "tipo", values_to = "valor") %>%
+  mutate(tipo = recode(tipo, "total_obitos" = "Óbitos", "total_expostos" = "Expostos"))
+
+p_totais_facet <- ggplot(totais_long, aes(x = idade, y = valor, color = tipo)) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~tipo, scales = "free_y") +
+  labs(title = "Expostos e Óbitos Totais por Idade (2012-2014 Agregados)", x = "Idade", y = "Total") +
+  scale_color_manual(values = c("Óbitos" = "tomato", "Expostos" = "steelblue")) +
+  theme(legend.position = "none")
+
+exportar_e_interagir(p_totais_facet, "04_grafico_expostos_obitos_totais.png", height = GG_HEIGHT * 0.9)
+```
+
+# 2. Comparação com Tábuas de Referência
+
+## 2.1 Leitura das tábuas de mortalidade
+
+```{r leitura-tabuas}
+#| label: leitura-tabuas
+
+parse_decimal_br <- function(x) {
+  x <- str_remove_all(as.character(x), '"')
+  as.numeric(str_replace(x, ",", "."))
+}
+
+at2000 <- read_csv("at2000.iba.csv", col_types = cols(.default = col_character())) %>%
+  transmute(idade = as.integer(idade), at2000_m = parse_decimal_br(`at2000-m`))
+
+brems2021 <- read_csv("brems2021.iba.csv", col_types = cols(.default = col_character())) %>%
+  transmute(idade = as.integer(idade), brems2021_sb_m = parse_decimal_br(`brems2021sb-m`))
+
+head(at2000); head(brems2021)
+```
+
+## 2.2 Óbitos observados vs. esperados pelas tábuas
+
+```{r obitos-esperados-tabuas}
+#| label: fig-obitos-esperados-tabuas
+
+comparativo_tabuas <- totais_idade %>%
+  select(idade, total_obitos, total_expostos) %>%
+  inner_join(at2000, by = "idade") %>%
+  inner_join(brems2021, by = "idade") %>%
+  mutate(
+    obt_esperado_at2000 = total_expostos * at2000_m,
+    obt_esperado_brems  = total_expostos * brems2021_sb_m,
+    qx_observado        = total_obitos / total_expostos
+  )
+
+p_obitos_esperados <- ggplot(comparativo_tabuas) +
+  geom_line(aes(x = idade, y = total_obitos,       color = "Observado"), alpha = 0.5, linetype = "dashed") +
+  geom_line(aes(x = idade, y = obt_esperado_at2000, color = "AT-2000 (m)")) +
+  geom_line(aes(x = idade, y = obt_esperado_brems,  color = "BR-EMS 2021 sb (m)")) +
+  scale_color_manual(values = paleta_tabuas, name = NULL) +
+  labs(title = "Óbitos Observados vs. Esperados pelas Tábuas de Referência",
+       x = "Idade", y = "Óbitos Totais (2012-2014)")
+
+exportar_e_interagir(p_obitos_esperados, "05_grafico_obitos_esperados_tabuas.png")
+```
+
+## 2.3 Log-taxas: carteira vs. tábuas
+
+```{r log-taxas-tabuas}
+#| label: fig-log-taxas-tabuas
+
+p_log_taxas_tabuas <- ggplot(comparativo_tabuas) +
+  geom_point(aes(x = idade, y = qx_observado,    color = "Observado"), alpha = 0.5) +
+  geom_line(aes(x = idade, y = at2000_m,          color = "AT-2000 (m)")) +
+  geom_line(aes(x = idade, y = brems2021_sb_m,    color = "BR-EMS 2021 sb (m)")) +
+  scale_color_manual(values = paleta_tabuas, name = NULL) +
+  scale_y_log10() +
+  labs(title = "Log-Taxas de Mortalidade: Carteira vs. Tábuas de Referência",
+       x = "Idade", y = "log(qx) [escala log10]")
+
+exportar_e_interagir(p_log_taxas_tabuas, "06_grafico_log_taxas_tabuas.png")
+```
+
+```{r tabela-totais-tabuas}
+#| label: tbl-totais-tabuas
+
+totais_comp <- comparativo_tabuas %>%
+  summarise(Observado = sum(total_obitos),
+            `Esperado AT-2000` = sum(obt_esperado_at2000),
+            `Esperado BR-EMS 2021 sb` = sum(obt_esperado_brems))
+
+kable(totais_comp, digits = 1,
+      caption = "Óbitos totais: observado vs. esperado por cada tábua (2012-2014)")
+```
+
+# 3. Definição dos Perfis de Risco — Dois Critérios de Segmentação
+
+## 3.1 Critério A — Faixas Etárias Fixas
+
+```{r definicao-faixas}
+#| label: definicao-faixas
+
+intervalos_idade <- c(0, 18, 40, 60, 80, 116)
+labels_faixas    <- c("[0-18)", "[18-40)", "[40-60)", "[60-80)", "80+")
+
+totais_idade <- totais_idade %>%
+  mutate(faixa_etaria = cut(idade, breaks = intervalos_idade, right = FALSE, labels = labels_faixas))
+
+fundo_long <- fundo_long %>%
+  mutate(faixa_etaria = cut(idade, breaks = intervalos_idade, right = FALSE, labels = labels_faixas))
+```
+
+```{r grafico-faixas-obitos}
+#| label: fig-faixas-obitos
+
+p_faixas_obitos <- ggplot(totais_idade, aes(x = idade, y = total_obitos, color = faixa_etaria)) +
+  geom_line() + geom_point(size = 1.5) +
+  labs(title = "Distribuição de Óbitos por Faixa Etária", x = "Idade", y = "Total de Óbitos") +
+  scale_color_manual(values = paleta_faixas)
+
+exportar_e_interagir(p_faixas_obitos, "07_grafico_obitos_por_faixa.png")
+```
+
+```{r grafico-faixas-boxplot}
+#| label: fig-faixas-boxplot
+
+p_faixas_boxplot <- ggplot(totais_idade, aes(x = faixa_etaria, y = total_obitos, fill = faixa_etaria)) +
+  geom_boxplot() +
+  labs(title = "Distribuição de Óbitos por Faixa Etária (Boxplot)",
+       x = "Faixa Etária", y = "Total de Óbitos") +
+  scale_fill_manual(values = paleta_faixas)
+
+exportar_e_interagir(p_faixas_boxplot, "08_grafico_boxplot_faixas.png")
+```
+
+```{r consolidacao-faixas}
+#| label: tbl-consolidacao-faixas
+
+resumo_faixas <- totais_idade %>%
+  group_by(faixa_etaria) %>%
+  summarise(idade_min = min(idade), idade_max = max(idade),
+            total_obitos = sum(total_obitos), total_expostos = sum(total_expostos),
+            .groups = "drop") %>%
+  mutate(qx_medio = total_obitos / total_expostos)
+
+kable(resumo_faixas, digits = c(0, 0, 0, 0, 0, 5),
+      col.names = c("Faixa Etária", "Idade Mín.", "Idade Máx.", "Total Óbitos",
+                    "Total Expostos", "qx Médio"),
+      caption = "Resumo consolidado por faixa etária (2012-2014 agregados)")
+
+exportar_tabela_latex(
+  kable(resumo_faixas, format = "latex", booktabs = TRUE,
+        digits = c(0, 0, 0, 0, 0, 5),
+        col.names = c("Faixa Etária", "Idade Mín.", "Idade Máx.", "Total Óbitos",
+                      "Total Expostos", "$\\hat{q}_x$ Médio"),
+        caption = "Faixas etárias: idade, exposição e mortalidade (2012--2014)",
+        label = "tab:faixas_etarias", escape = FALSE),
+  "09_tabela_faixas_etarias.tex"
+)
+```
+
+## 3.2 Critério B — Clusterização K-means (k = 3)
+
+```{r kmeans-prep}
+#| label: kmeans-prep
+
+idade_min_analise <- 18
+idade_max_analise <- 105
+
+dados_faixa_quinquenal <- fundo_long %>%
+  group_by(idade) %>%
+  summarise(expostos = sum(expostos), obitos = sum(obitos), .groups = "drop") %>%
+  filter(idade >= idade_min_analise, idade <= idade_max_analise) %>%
+  mutate(
+    qx_emp = obitos / expostos,
+    log_qx = if_else(qx_emp > 0, log(qx_emp), NA_real_)
+  ) %>%
+  mutate(faixa_quin = cut(
+    idade,
+    breaks = seq(15, 110, by = 5),
+    right  = FALSE,
+    labels = paste(seq(15, 105, by = 5), seq(19, 109, by = 5), sep = "-")
+  )) %>%
+  group_by(faixa_quin) %>%
+  summarise(
+    idade_media = mean(idade),
+    expostos    = sum(expostos),
+    obitos      = sum(obitos),
+    .groups     = "drop"
+  ) %>%
+  filter(expostos > 0, obitos > 0) %>%
+  mutate(qx_emp = obitos / expostos, log_qx = log(qx_emp))
+
+base_cluster_std <- dados_faixa_quinquenal %>%
+  mutate(idade_z = scale(idade_media)[, 1], logqx_z = scale(log_qx)[, 1])
+
+kable(base_cluster_std %>% select(faixa_quin, idade_media, log_qx, idade_z, logqx_z),
+      digits = 3, caption = "Variáveis padronizadas utilizadas na clusterização K-means")
+```
+
+```{r kmeans-fit}
+#| label: kmeans-fit
+
+set.seed(42)
+kmeans_fit <- kmeans(base_cluster_std %>% select(idade_z, logqx_z), centers = 3, nstart = 25)
+base_cluster_std$cluster_raw <- kmeans_fit$cluster
+
+# Rótulos ordenados por idade média crescente para consistência interpretativa
+ordem_clusters <- base_cluster_std %>%
+  group_by(cluster_raw) %>%
+  summarise(idade_media_cluster = mean(idade_media), .groups = "drop") %>%
+  arrange(idade_media_cluster) %>%
+  mutate(cluster_label = factor(row_number(), levels = 1:3,
+                                labels = c("Baixo Risco", "Risco Moderado", "Alto Risco")))
+
+base_cluster_std <- base_cluster_std %>%
+  left_join(ordem_clusters %>% select(cluster_raw, cluster_label), by = "cluster_raw")
+
+kable(base_cluster_std %>% select(faixa_quin, idade_media, log_qx, cluster_label),
+      digits = 3, col.names = c("Faixa Quinquenal", "Idade Média", "log(qx)", "Perfil de Risco"),
+      caption = "Atribuição de perfil de risco por faixa etária (K-means, k=3)")
+```
+
+```{r grafico-clusters}
+#| label: fig-clusters
+
+grafico_clusters <- ggplot(base_cluster_std, aes(x = idade_media, y = log_qx, color = cluster_label)) +
+  geom_point(size = 3.5, alpha = 0.85) +
+  geom_text(aes(label = faixa_quin), vjust = -1, size = 2.6, show.legend = FALSE) +
+  scale_color_manual(values = paleta_clusters, name = "Perfil de Risco") +
+  labs(title    = "Perfis de Risco por Clusterização (K-means, k = 3)",
+       subtitle = "Agrupamento de faixas etárias com mortalidade homogênea",
+       x = "Idade Média da Faixa", y = expression(log(hat(q)[x])))
+
+exportar_e_interagir(grafico_clusters, "10_grafico_clusters_kmeans.png")
+```
+
+```{r mapeamento-clusters}
+#| label: mapeamento-clusters
+
+fronteiras_cluster <- base_cluster_std %>%
+  group_by(cluster_label) %>%
+  summarise(idade_min_faixa = min(idade_media) - 2.5,
+            idade_max_faixa = max(idade_media) + 2.5, .groups = "drop") %>%
+  arrange(idade_min_faixa) %>%
+  mutate(
+    idade_min_faixa = if_else(row_number() == 1, idade_min_analise, idade_min_faixa),
+    idade_max_faixa = if_else(row_number() == n(), idade_max_analise, idade_max_faixa)
+  )
+
+kable(fronteiras_cluster, digits = 1,
+      col.names = c("Perfil de Risco", "Idade Mínima", "Idade Máxima"),
+      caption = "Fronteiras de idade de cada perfil de risco (K-means)")
+
+classificar_perfil <- function(idade) {
+  case_when(
+    idade >= fronteiras_cluster$idade_min_faixa[1] & idade <= fronteiras_cluster$idade_max_faixa[1] ~
+      as.character(fronteiras_cluster$cluster_label[1]),
+    idade >= fronteiras_cluster$idade_min_faixa[2] & idade <= fronteiras_cluster$idade_max_faixa[2] ~
+      as.character(fronteiras_cluster$cluster_label[2]),
+    idade >= fronteiras_cluster$idade_min_faixa[3] & idade <= fronteiras_cluster$idade_max_faixa[3] ~
+      as.character(fronteiras_cluster$cluster_label[3]),
+    TRUE ~ NA_character_
+  )
+}
+
+fundo_long_kmeans <- fundo_long %>%
+  filter(idade >= idade_min_analise, idade <= idade_max_analise) %>%
+  mutate(perfil_risco = classificar_perfil(idade)) %>%
+  filter(!is.na(perfil_risco)) %>%
+  mutate(perfil_risco = factor(perfil_risco, levels = c("Baixo Risco", "Risco Moderado", "Alto Risco")))
+
+glimpse(fundo_long_kmeans)
+```
+
+```{r tabela-perfis-kmeans}
+#| label: tbl-perfis-kmeans
+
+tabela_perfis_kmeans <- fundo_long_kmeans %>%
+  group_by(perfil_risco) %>%
+  summarise(idade_min = min(idade), idade_max = max(idade),
+            total_expostos = sum(expostos), total_obitos = sum(obitos), .groups = "drop") %>%
+  mutate(qx_medio = total_obitos / total_expostos)
+
+kable(tabela_perfis_kmeans, digits = c(0, 0, 0, 0, 0, 5),
+      col.names = c("Perfil de Risco", "Idade Mín.", "Idade Máx.", "Total Expostos",
+                    "Total Óbitos", "qx Médio"),
+      caption = "Perfis de risco K-means: faixas de idade, exposição e mortalidade (2012-2014)")
+
+exportar_tabela_latex(
+  kable(tabela_perfis_kmeans, format = "latex", booktabs = TRUE,
+        digits = c(0, 0, 0, 0, 0, 5),
+        col.names = c("Perfil de Risco", "Idade Mín.", "Idade Máx.", "Total Expostos",
+                      "Total Óbitos", "$\\hat{q}_x$ Médio"),
+        caption = "Perfis de risco K-means: faixas de idade, exposição e mortalidade (2012--2014)",
+        label = "tab:perfis_kmeans", escape = FALSE),
+  "11_tabela_perfis_kmeans.tex"
+)
+```
+
+# 4. Modelo de Credibilidade de Bühlmann-Straub
+
+## 4.1 Função auxiliar de Bühlmann-Straub
+
+```{r funcao-buhlmann-straub}
+#| label: funcao-bs
+
+estimar_buhlmann_straub <- function(dados_long_grupo, col_grupo) {
+  base_bs <- dados_long_grupo %>%
+    group_by(across(all_of(col_grupo)), ano) %>%
+    summarise(w_it = sum(expostos), o_it = sum(obitos), .groups = "drop") %>%
+    mutate(X_it = o_it / w_it) %>%
+    arrange(across(all_of(col_grupo)), ano)
+
+  I_grupos <- n_distinct(base_bs[[col_grupo]])
+
+  resumo_grupo <- base_bs %>%
+    group_by(across(all_of(col_grupo))) %>%
+    summarise(n_i = n(), w_i = sum(w_it),
+              X_i_bar = sum(w_it * X_it) / sum(w_it), .groups = "drop")
+
+  w_total <- sum(resumo_grupo$w_i)
+  mu0_hat <- sum(resumo_grupo$w_i * resumo_grupo$X_i_bar) / w_total
+
+  sigma2_hat <- base_bs %>%
+    left_join(resumo_grupo %>% select(all_of(col_grupo), X_i_bar), by = col_grupo) %>%
+    group_by(across(all_of(col_grupo))) %>%
+    summarise(soma_quad = sum(w_it * (X_it - X_i_bar)^2), n_i = n(), .groups = "drop") %>%
+    summarise(sigma2 = sum(soma_quad) / sum(n_i - 1)) %>%
+    pull(sigma2)
+
+  num_tau  <- sum(resumo_grupo$w_i * (resumo_grupo$X_i_bar - mu0_hat)^2) -
+                (I_grupos - 1) * sigma2_hat
+  den_tau  <- w_total - sum(resumo_grupo$w_i^2) / w_total
+  tau2_hat <- max(num_tau / den_tau, 0)
+
+  ultimo_ano <- max(base_bs$ano)
+
+  resultados <- resumo_grupo %>%
+    mutate(
+      mu0_hat = mu0_hat, sigma2_hat = sigma2_hat, tau2_hat = tau2_hat,
+      Z_i = w_i / (w_i + sigma2_hat / tau2_hat),
+      qx_credibilizado = Z_i * X_i_bar + (1 - Z_i) * mu0_hat
+    ) %>%
+    left_join(
+      base_bs %>% filter(ano == ultimo_ano) %>%
+        select(all_of(col_grupo), w_it_base = w_it, o_it_base = o_it),
+      by = col_grupo
+    ) %>%
+    mutate(obitos_esperados_bs = qx_credibilizado * w_it_base)
+
+  list(base_bs = base_bs, resumo = resultados, mu0_hat = mu0_hat,
+       sigma2_hat = sigma2_hat, tau2_hat = tau2_hat, ultimo_ano = ultimo_ano)
+}
+```
+
+## 4.2 BS-Faixas — Bühlmann-Straub com Faixas Etárias Fixas
+
+```{r bs-faixas}
+#| label: bs-faixas
+
+bs_faixas <- estimar_buhlmann_straub(fundo_long, "faixa_etaria")
+
+cat("Parâmetros estruturais — BS-Faixas:\n")
+cat(sprintf("  mu0_hat    = %.6f\n", bs_faixas$mu0_hat))
+cat(sprintf("  sigma2_hat = %.6f\n", bs_faixas$sigma2_hat))
+cat(sprintf("  tau2_hat   = %.8f\n", bs_faixas$tau2_hat))
+
+kable(
+  bs_faixas$resumo %>%
+    select(faixa_etaria, n_i, w_i, X_i_bar, Z_i, qx_credibilizado, obitos_esperados_bs),
+  digits = c(0, 0, 0, 6, 4, 6, 1),
+  col.names = c("Faixa Etária", "$n_i$", "$w_i$", "$\\bar{X}_i$",
+                "$Z_i$", "$\\hat{q}_i^{BS}$", "Óbitos Esp."),
+  caption = "Bühlmann-Straub — segmentação por faixas etárias fixas"
+)
+
+exportar_tabela_latex(
+  kable(bs_faixas$resumo %>%
+          select(faixa_etaria, n_i, w_i, X_i_bar, Z_i, qx_credibilizado, obitos_esperados_bs),
+        format = "latex", booktabs = TRUE,
+        digits = c(0, 0, 0, 6, 4, 6, 1),
+        col.names = c("Faixa Etária", "$n_i$", "$w_i$", "$\\bar{X}_i$",
+                      "$Z_i$", "$\\hat{q}_i^{BS}$", "Óbitos Esp."),
+        caption = "Resultados BS com faixas etárias fixas",
+        label = "tab:bs_faixas", escape = FALSE),
+  "12_tabela_bs_faixas.tex"
+)
+```
+
+## 4.3 BS-Kmeans — Bühlmann-Straub com K-means
+
+```{r bs-kmeans}
+#| label: bs-kmeans
+
+bs_kmeans <- estimar_buhlmann_straub(fundo_long_kmeans, "perfil_risco")
+
+cat("Parâmetros estruturais — BS-Kmeans:\n")
+cat(sprintf("  mu0_hat    = %.6f\n", bs_kmeans$mu0_hat))
+cat(sprintf("  sigma2_hat = %.6f\n", bs_kmeans$sigma2_hat))
+cat(sprintf("  tau2_hat   = %.8f\n", bs_kmeans$tau2_hat))
+
+kable(
+  bs_kmeans$resumo %>%
+    select(perfil_risco, n_i, w_i, X_i_bar, Z_i, qx_credibilizado, obitos_esperados_bs),
+  digits = c(0, 0, 0, 6, 4, 6, 1),
+  col.names = c("Perfil de Risco", "$n_i$", "$w_i$", "$\\bar{X}_i$",
+                "$Z_i$", "$\\hat{q}_i^{BS}$", "Óbitos Esp."),
+  caption = "Bühlmann-Straub — segmentação por K-means (k=3)"
+)
+
+exportar_tabela_latex(
+  kable(bs_kmeans$resumo %>%
+          select(perfil_risco, n_i, w_i, X_i_bar, Z_i, qx_credibilizado, obitos_esperados_bs),
+        format = "latex", booktabs = TRUE,
+        digits = c(0, 0, 0, 6, 4, 6, 1),
+        col.names = c("Perfil de Risco", "$n_i$", "$w_i$", "$\\bar{X}_i$",
+                      "$Z_i$", "$\\hat{q}_i^{BS}$", "Óbitos Esp."),
+        caption = "Resultados BS com K-means (k=3)",
+        label = "tab:bs_kmeans", escape = FALSE),
+  "13_tabela_bs_kmeans.tex"
+)
+```
+
+# 5. Modelo de Credibilidade Totalmente Especificado (Full Bayes)
+
+## 5.1 FB-Faixas — Full Bayes com Faixas Etárias Fixas
+
+```{stan, output.var="modelo_stan_buhlmann"}
+data {
+  int<lower=1> N;
+  int<lower=1> K;
+  int<lower=1, upper=K> grupo[N];
+  int<lower=0> obitos[N];
+  vector<lower=0>[N] expostos;
+}
+parameters {
+  real mu;
+  real<lower=0> tau;
+  vector[K] log_theta_raw;
+}
+transformed parameters {
+  vector[K] log_theta;
+  vector[K] theta;
+  log_theta = mu + tau * log_theta_raw;
+  theta = exp(log_theta);
+}
+model {
+  mu ~ normal(-4, 2);
+  tau ~ student_t(3, 0, 1);
+  log_theta_raw ~ std_normal();
+  for (n in 1:N) {
+    obitos[n] ~ poisson(expostos[n] * theta[grupo[n]]);
+  }
+}
+generated quantities {
+  int obitos_pred[N];
+  for (n in 1:N) {
+    obitos_pred[n] = poisson_rng(expostos[n] * theta[grupo[n]]);
+  }
+}
+```
+
+```{r stan-faixas-dados}
+#| label: stan-faixas-dados
+
+base_bs_faixas <- bs_faixas$base_bs
+
+dados_stan_faixas <- list(
+  N        = nrow(base_bs_faixas),
+  K        = n_distinct(base_bs_faixas$faixa_etaria),
+  grupo    = as.integer(factor(base_bs_faixas$faixa_etaria, levels = labels_faixas)),
+  obitos   = as.integer(base_bs_faixas$o_it),
+  expostos = base_bs_faixas$w_it
+)
+
+str(dados_stan_faixas)
+```
+
+```{r stan-faixas-fit}
+#| label: stan-faixas-fit
+#| cache: false
+
+set.seed(123)
+
+fit_bayes_faixas <- stan(
+  model_code = modelo_stan_buhlmann@model_code,
+  data       = dados_stan_faixas,
+  chains     = 4, iter = 4000, warmup = 1000, seed = 123,
+  control    = list(adapt_delta = 0.95, max_treedepth = 12)
+)
+
+print(fit_bayes_faixas, pars = c("mu", "tau", "theta"), probs = c(0.025, 0.5, 0.975))
+```
+
+```{r stan-faixas-diagnostico}
+#| label: fig-posteriori-faixas
+
+posterior_array_faixas <- as.array(fit_bayes_faixas)
+nomes_theta_faixas     <- paste0("theta[", seq_along(labels_faixas), "]")
+labels_nomeados_faixas <- setNames(labels_faixas, nomes_theta_faixas)
+
+grafico_dens_faixas <- mcmc_areas(posterior_array_faixas, pars = nomes_theta_faixas, prob = 0.90) +
+  scale_y_discrete(labels = labels_nomeados_faixas) +
+  labs(title    = "Distribuição a Posteriori — Faixas Etárias Fixas",
+       subtitle = "Modelo Poisson-Lognormal (Full Bayes) — IC 90%",
+       x = expression(theta[i])) + tema_lab
+
+grafico_trace_faixas <- mcmc_trace(posterior_array_faixas, pars = c("mu", "tau")) +
+  labs(title = "Trace Plots — FB-Faixas") + tema_lab
+
+grafico_post_faixas <- grid.arrange(grafico_dens_faixas, grafico_trace_faixas,
+                                    ncol = 1, heights = c(1.3, 1))
+ggsave(file.path(dir_outputs, "14_grafico_posteriori_fb_faixas.png"),
+       grafico_post_faixas, width = GG_WIDTH, height = GG_HEIGHT * 1.6, dpi = GG_DPI)
+grafico_post_faixas
+```
+
+```{r stan-faixas-extrai}
+#| label: stan-faixas-extrai
+
+resumo_posterior_faixas <- summary(fit_bayes_faixas, pars = "theta",
+                                    probs = c(0.025, 0.5, 0.975))$summary %>%
+  as_tibble(rownames = "parametro") %>%
+  mutate(faixa_etaria = factor(labels_faixas, levels = labels_faixas)) %>%
+  select(faixa_etaria, media_posterior = mean, mediana_posterior = `50%`,
+         ic_2.5 = `2.5%`, ic_97.5 = `97.5%`, n_eff, Rhat)
+
+kable(resumo_posterior_faixas, digits = 6,
+      caption = "Resumo da distribuição a posteriori — FB-Faixas")
+```
+
+## 5.2 FB-Kmeans — Full Bayes com K-means
+
+```{r stan-kmeans-dados}
+#| label: stan-kmeans-dados
+
+labels_clusters <- c("Baixo Risco", "Risco Moderado", "Alto Risco")
+base_bs_kmeans  <- bs_kmeans$base_bs
+
+dados_stan_kmeans <- list(
+  N        = nrow(base_bs_kmeans),
+  K        = n_distinct(base_bs_kmeans$perfil_risco),
+  grupo    = as.integer(factor(base_bs_kmeans$perfil_risco, levels = labels_clusters)),
+  obitos   = as.integer(base_bs_kmeans$o_it),
+  expostos = base_bs_kmeans$w_it
+)
+
+str(dados_stan_kmeans)
+```
+
+```{r stan-kmeans-fit}
+#| label: stan-kmeans-fit
+#| cache: false
+
+set.seed(456)
+
+fit_bayes_kmeans <- stan(
+  model_code = modelo_stan_buhlmann@model_code,
+  data       = dados_stan_kmeans,
+  chains     = 4, iter = 4000, warmup = 1000, seed = 456,
+  control    = list(adapt_delta = 0.95, max_treedepth = 12)
+)
+
+print(fit_bayes_kmeans, pars = c("mu", "tau", "theta"), probs = c(0.025, 0.5, 0.975))
+```
+
+```{r stan-kmeans-diagnostico}
+#| label: fig-posteriori-kmeans
+
+posterior_array_kmeans <- as.array(fit_bayes_kmeans)
+nomes_theta_kmeans     <- paste0("theta[", seq_along(labels_clusters), "]")
+labels_nomeados_kmeans <- setNames(labels_clusters, nomes_theta_kmeans)
+
+grafico_dens_kmeans <- mcmc_areas(posterior_array_kmeans, pars = nomes_theta_kmeans, prob = 0.90) +
+  scale_y_discrete(labels = labels_nomeados_kmeans) +
+  labs(title    = "Distribuição a Posteriori — K-means (k=3)",
+       subtitle = "Modelo Poisson-Lognormal (Full Bayes) — IC 90%",
+       x = expression(theta[i])) + tema_lab
+
+grafico_trace_kmeans <- mcmc_trace(posterior_array_kmeans, pars = c("mu", "tau")) +
+  labs(title = "Trace Plots — FB-Kmeans") + tema_lab
+
+grafico_post_kmeans <- grid.arrange(grafico_dens_kmeans, grafico_trace_kmeans,
+                                    ncol = 1, heights = c(1.3, 1))
+ggsave(file.path(dir_outputs, "15_grafico_posteriori_fb_kmeans.png"),
+       grafico_post_kmeans, width = GG_WIDTH, height = GG_HEIGHT * 1.6, dpi = GG_DPI)
+grafico_post_kmeans
+```
+
+```{r stan-kmeans-extrai}
+#| label: stan-kmeans-extrai
+
+# Versão interativa das densidades a posteriori (K-means)
+draws_theta_kmeans <- map_dfr(seq_along(nomes_theta_kmeans), function(k) {
+  tibble(
+    perfil_risco = labels_clusters[k],
+    theta        = as.vector(posterior_array_kmeans[, , nomes_theta_kmeans[k]])
+  )
+}) %>%
+  mutate(perfil_risco = factor(perfil_risco, levels = labels_clusters))
+
+p_dens_kmeans_plotly <- ggplot(draws_theta_kmeans,
+                                aes(x = theta, fill = perfil_risco, color = perfil_risco)) +
+  geom_density(alpha = 0.35, linewidth = 0.8) +
+  scale_fill_manual(values = paleta_clusters, name = NULL) +
+  scale_color_manual(values = paleta_clusters, name = NULL) +
+  labs(title = "Distribuição a Posteriori — FB-Kmeans",
+       x = expression(theta[i]), y = "Densidade")
+
+ggplotly(p_dens_kmeans_plotly) %>%
+  layout(hoverlabel = list(bgcolor = "white"), legend = list(orientation = "h", y = -0.2))
+
+resumo_posterior_kmeans <- summary(fit_bayes_kmeans, pars = "theta",
+                                    probs = c(0.025, 0.5, 0.975))$summary %>%
+  as_tibble(rownames = "parametro") %>%
+  mutate(perfil_risco = factor(labels_clusters, levels = labels_clusters)) %>%
+  select(perfil_risco, media_posterior = mean, mediana_posterior = `50%`,
+         ic_2.5 = `2.5%`, ic_97.5 = `97.5%`, n_eff, Rhat)
+
+kable(resumo_posterior_kmeans, digits = 6,
+      caption = "Resumo da distribuição a posteriori — FB-Kmeans")
+```
+
+# 6. Comparação do Desempenho Preditivo — Quatro Modelos vs. Tábuas
+
+## 6.1 Médias preditivas a posteriori do Full Bayes
+
+```{r bayes-preditivo}
+#| label: bayes-preditivo
+
+ultimo_ano <- "2014"
+
+# FB-Faixas
+obitos_pred_faixas  <- as.matrix(fit_bayes_faixas, pars = "obitos_pred")
+indices_2014_faixas <- bs_faixas$base_bs %>%
+  mutate(idx = row_number()) %>% filter(ano == ultimo_ano) %>%
+  select(faixa_etaria, idx)
+
+media_pred_fb_faixas <- indices_2014_faixas %>%
+  mutate(media_pred_fb_faixas = vapply(idx, function(i) mean(obitos_pred_faixas[, i]), numeric(1))) %>%
+  select(faixa_etaria, media_pred_fb_faixas)
+
+# FB-Kmeans
+obitos_pred_kmeans  <- as.matrix(fit_bayes_kmeans, pars = "obitos_pred")
+indices_2014_kmeans <- bs_kmeans$base_bs %>%
+  mutate(idx = row_number()) %>% filter(ano == ultimo_ano) %>%
+  select(perfil_risco, idx)
+
+media_pred_fb_kmeans <- indices_2014_kmeans %>%
+  mutate(media_pred_fb_kmeans = vapply(idx, function(i) mean(obitos_pred_kmeans[, i]), numeric(1))) %>%
+  select(perfil_risco, media_pred_fb_kmeans)
+```
+
+## 6.2 Tabela consolidada — Faixas Etárias Fixas
+
+```{r tabela-consolidada-faixas}
+#| label: tbl-consolidada-faixas
+
+obitos_tabuas_faixas_2014 <- fundo_long %>%
+  filter(ano == ultimo_ano) %>%
+  inner_join(at2000, by = "idade") %>%
+  inner_join(brems2021, by = "idade") %>%
+  group_by(faixa_etaria) %>%
+  summarise(obt_esp_at2000 = sum(expostos * at2000_m),
+            obt_esp_brems  = sum(expostos * brems2021_sb_m), .groups = "drop")
+
+tabela_cons_faixas <- bs_faixas$base_bs %>%
+  filter(ano == ultimo_ano) %>%
+  select(faixa_etaria, obitos_obs_2014 = o_it) %>%
+  left_join(obitos_tabuas_faixas_2014, by = "faixa_etaria") %>%
+  left_join(bs_faixas$resumo %>% select(faixa_etaria, obt_bs = obitos_esperados_bs), by = "faixa_etaria") %>%
+  left_join(media_pred_fb_faixas, by = "faixa_etaria")
+
+kable(tabela_cons_faixas, digits = 1,
+      col.names = c("Faixa Etária", "Observado (2014)", "AT-2000",
+                    "BR-EMS 2021 sb", "BS-Faixas", "FB-Faixas"),
+      caption = "Comparação consolidada — segmentação por faixas etárias fixas (2014)")
+
+exportar_tabela_latex(
+  kable(tabela_cons_faixas, format = "latex", booktabs = TRUE, digits = 1,
+        col.names = c("Faixa Etária", "Observado (2014)", "AT-2000",
+                      "BR-EMS 2021 sb", "BS-Faixas", "FB-Faixas"),
+        caption = "Comparação consolidada (faixas fixas): observado vs.\\ tábuas vs.\\ modelos de credibilidade",
+        label = "tab:consolidada_faixas", escape = FALSE),
+  "16_tabela_consolidada_faixas.tex"
+)
+```
+
+## 6.3 Tabela consolidada — K-means
+
+```{r tabela-consolidada-kmeans}
+#| label: tbl-consolidada-kmeans
+
+obitos_tabuas_kmeans_2014 <- fundo_long_kmeans %>%
+  filter(ano == ultimo_ano) %>%
+  inner_join(at2000, by = "idade") %>%
+  inner_join(brems2021, by = "idade") %>%
+  group_by(perfil_risco) %>%
+  summarise(obt_esp_at2000 = sum(expostos * at2000_m),
+            obt_esp_brems  = sum(expostos * brems2021_sb_m), .groups = "drop")
+
+tabela_cons_kmeans <- bs_kmeans$base_bs %>%
+  filter(ano == ultimo_ano) %>%
+  select(perfil_risco, obitos_obs_2014 = o_it) %>%
+  left_join(obitos_tabuas_kmeans_2014, by = "perfil_risco") %>%
+  left_join(bs_kmeans$resumo %>% select(perfil_risco, obt_bs = obitos_esperados_bs), by = "perfil_risco") %>%
+  left_join(media_pred_fb_kmeans, by = "perfil_risco")
+
+kable(tabela_cons_kmeans, digits = 1,
+      col.names = c("Perfil de Risco", "Observado (2014)", "AT-2000",
+                    "BR-EMS 2021 sb", "BS-Kmeans", "FB-Kmeans"),
+      caption = "Comparação consolidada — segmentação por K-means (k=3) (2014)")
+
+exportar_tabela_latex(
+  kable(tabela_cons_kmeans, format = "latex", booktabs = TRUE, digits = 1,
+        col.names = c("Perfil de Risco", "Observado (2014)", "AT-2000",
+                      "BR-EMS 2021 sb", "BS-Kmeans", "FB-Kmeans"),
+        caption = "Comparação consolidada (K-means): observado vs.\\ tábuas vs.\\ modelos de credibilidade",
+        label = "tab:consolidada_kmeans", escape = FALSE),
+  "17_tabela_consolidada_kmeans.tex"
+)
+```
+
+## 6.4 Gráfico comparativo — Faixas Etárias Fixas
+
+```{r grafico-desempenho-faixas}
+#| label: fig-desempenho-faixas
+
+paleta_metodos_faixas <- c(
+  "Observado (2014)" = "black", "AT-2000" = "#D62728",
+  "BR-EMS 2021 sb" = "#2CA02C", "BS-Faixas" = "#1F77B4", "FB-Faixas" = "#9467BD"
+)
+
+desempenho_faixas_long <- tabela_cons_faixas %>%
+  rename(`Observado (2014)` = obitos_obs_2014, `AT-2000` = obt_esp_at2000,
+         `BR-EMS 2021 sb` = obt_esp_brems, `BS-Faixas` = obt_bs, `FB-Faixas` = media_pred_fb_faixas) %>%
+  pivot_longer(cols = -faixa_etaria, names_to = "metodo", values_to = "obitos") %>%
+  mutate(metodo = factor(metodo, levels = names(paleta_metodos_faixas)))
+
+p_desemp_faixas <- ggplot(desempenho_faixas_long, aes(x = faixa_etaria, y = obitos, fill = metodo)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  scale_fill_manual(values = paleta_metodos_faixas, name = NULL) +
+  labs(title    = "Desempenho Preditivo — Faixas Etárias Fixas",
+       subtitle = "Óbitos observados vs. tábuas vs. BS-Faixas vs. FB-Faixas (2014)",
+       x = "Faixa Etária", y = "Número de Óbitos")
+
+exportar_e_interagir(p_desemp_faixas, "18_grafico_desempenho_faixas.png", width = GG_WIDTH * 1.15)
+```
+
+## 6.5 Gráfico comparativo — K-means
+
+```{r grafico-desempenho-kmeans}
+#| label: fig-desempenho-kmeans
+
+paleta_metodos_kmeans <- c(
+  "Observado (2014)" = "black", "AT-2000" = "#D62728",
+  "BR-EMS 2021 sb" = "#2CA02C", "BS-Kmeans" = "#1F77B4", "FB-Kmeans" = "#9467BD"
+)
+
+desempenho_kmeans_long <- tabela_cons_kmeans %>%
+  rename(`Observado (2014)` = obitos_obs_2014, `AT-2000` = obt_esp_at2000,
+         `BR-EMS 2021 sb` = obt_esp_brems, `BS-Kmeans` = obt_bs, `FB-Kmeans` = media_pred_fb_kmeans) %>%
+  pivot_longer(cols = -perfil_risco, names_to = "metodo", values_to = "obitos") %>%
+  mutate(metodo = factor(metodo, levels = names(paleta_metodos_kmeans)))
+
+p_desemp_kmeans <- ggplot(desempenho_kmeans_long, aes(x = perfil_risco, y = obitos, fill = metodo)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.7) +
+  scale_fill_manual(values = paleta_metodos_kmeans, name = NULL) +
+  labs(title    = "Desempenho Preditivo — K-means (k=3)",
+       subtitle = "Óbitos observados vs. tábuas vs. BS-Kmeans vs. FB-Kmeans (2014)",
+       x = "Perfil de Risco", y = "Número de Óbitos")
+
+exportar_e_interagir(p_desemp_kmeans, "19_grafico_desempenho_kmeans.png", width = GG_WIDTH * 1.15)
+```
+
+## 6.6 Erro absoluto — comparação entre todos os modelos
+
+```{r avaliacao-ajuste-geral}
+#| label: avaliacao-ajuste-geral
+
+# Erro absoluto por grupo — faixas fixas
+erro_faixas <- tabela_cons_faixas %>%
+  mutate(
+    `AT-2000`        = abs(obt_esp_at2000       - obitos_obs_2014),
+    `BR-EMS 2021 sb` = abs(obt_esp_brems         - obitos_obs_2014),
+    `BS-Faixas`      = abs(obt_bs                - obitos_obs_2014),
+    `FB-Faixas`      = abs(media_pred_fb_faixas  - obitos_obs_2014)
+  ) %>%
+  select(faixa_etaria, `AT-2000`, `BR-EMS 2021 sb`, `BS-Faixas`, `FB-Faixas`)
+
+kable(erro_faixas, digits = 2,
+      col.names = c("Faixa Etária", "Erro AT-2000", "Erro BR-EMS", "Erro BS-Faixas", "Erro FB-Faixas"),
+      caption = "Erro absoluto por faixa etária — segmentação por faixas fixas (2014)")
+
+# Erro absoluto por grupo — K-means
+erro_kmeans <- tabela_cons_kmeans %>%
+  mutate(
+    `AT-2000`        = abs(obt_esp_at2000       - obitos_obs_2014),
+    `BR-EMS 2021 sb` = abs(obt_esp_brems         - obitos_obs_2014),
+    `BS-Kmeans`      = abs(obt_bs                - obitos_obs_2014),
+    `FB-Kmeans`      = abs(media_pred_fb_kmeans  - obitos_obs_2014)
+  ) %>%
+  select(perfil_risco, `AT-2000`, `BR-EMS 2021 sb`, `BS-Kmeans`, `FB-Kmeans`)
+
+kable(erro_kmeans, digits = 2,
+      col.names = c("Perfil de Risco", "Erro AT-2000", "Erro BR-EMS", "Erro BS-Kmeans", "Erro FB-Kmeans"),
+      caption = "Erro absoluto por perfil de risco — segmentação por K-means (2014)")
+
+# Resumo do erro total (soma sobre os grupos) por modelo
+resumo_erro <- bind_rows(
+  tabela_cons_faixas %>%
+    summarise(Segmentação = "Faixas Fixas",
+              `AT-2000`        = sum(abs(obt_esp_at2000      - obitos_obs_2014)),
+              `BR-EMS 2021 sb` = sum(abs(obt_esp_brems        - obitos_obs_2014)),
+              `BS`              = sum(abs(obt_bs               - obitos_obs_2014)),
+              `Full Bayes`      = sum(abs(media_pred_fb_faixas - obitos_obs_2014))),
+  tabela_cons_kmeans %>%
+    summarise(Segmentação = "K-means (k=3)",
+              `AT-2000`        = sum(abs(obt_esp_at2000       - obitos_obs_2014)),
+              `BR-EMS 2021 sb` = sum(abs(obt_esp_brems         - obitos_obs_2014)),
+              `BS`              = sum(abs(obt_bs                - obitos_obs_2014)),
+              `Full Bayes`      = sum(abs(media_pred_fb_kmeans  - obitos_obs_2014)))
+)
+
+kable(resumo_erro, digits = 1,
+      caption = "Erro absoluto total (soma sobre os grupos) por modelo e critério de segmentação (2014)")
+
+exportar_tabela_latex(
+  kable(resumo_erro, format = "latex", booktabs = TRUE, digits = 1,
+        caption = "Erro absoluto total por modelo e critério de segmentação (2014)",
+        label = "tab:erro_total", escape = FALSE),
+  "20_tabela_erro_total.tex"
+)
+```
+
+# 7. Insumos Exportados
+
+```{r listagem-final}
+#| label: listagem-final
+
+knitr::kable(
+  data.frame(Arquivo = sort(list.files(dir_outputs))),
+  caption = "Insumos exportados para outputs_overleaf/"
+)
+```
