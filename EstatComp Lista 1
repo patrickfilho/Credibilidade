@@ -1,0 +1,213 @@
+# Questão 1 - C
+
+# Obtenha uma amostra de tamanho n = 500 de uma t5 programando o algoritmo 
+# descrito em (b). Compare o histograma com a densidade t5.
+
+n = 500
+v = 5
+
+phi = 0
+x_amostra = 0
+
+for (i in 1:n)
+  {
+  phi[i] = rgamma (1, v/2, v/2)
+  x_amostra[i] = rnorm (1, 0, sd = sqrt(1/phi[i]))
+}
+
+hist(x_amostra, freq = FALSE, breaks = 25)
+curve(dt(x, df = v), add = TRUE )
+
+# A amostragem parece se adequara bem a curva e apresenta valores abaixo de -4,
+# e acima de 4 demonstrando que é capaz de capturar caudas pesadas, 
+# principalmente para valores de n maiores.
+
+# Questão 3 - b
+
+# (b) Fazendo uso das funções pnorm e qnorm do R (ou qualquer outra função que 
+# retorne a acumulada e sua inversa numericamente na linguagem de programação de 
+# sua preferência), escreva uma função que gere n amostras da distribuição alvo 
+# para valores de μ, σ2, a, b especificados pelo usuário.
+
+acum_norm_truncada <- function (n, media, variancia, a, b){
+  
+  dp = sqrt(variancia)
+  c1 = pnorm(b, mean = media, sd = dp) - pnorm(a, mean = media, sd = dp)
+  c2 = pnorm(a, mean = media, sd = dp)
+  
+  u = 0
+  x = 0
+  
+  for (i in 1:n) {
+    u[i] = runif(1)
+    x [i] = qnorm (u[i]*c1 + c2, mean = media, sd = dp)
+  }
+  
+  return(x)
+}
+
+
+# Questão 3 - c
+
+# Criando a função para mostrar a curva de uma normal truncada em a, b
+
+dnorm_trunc = function(x, a, b){
+  dnorm(x) / (pnorm(b) - pnorm(a))
+}
+
+# Como não foi estipulado um núm de amostras, vamos definir n = 500
+
+# i) Aplicando em N(0,1) truncada no intervalo (1,2)
+
+x_1 = acum_norm_truncada(500, 0, 1, 1, 2)
+hist(x_1, freq = FALSE, breaks = 25)
+curve(dnorm_trunc(x, 1, 2), add = TRUE)
+
+# ii) Aplicando em N(0,1) truncada no intervalo (4,5)
+
+x_2 = acum_norm_truncada(500, 0, 1, 4, 5)
+hist(x_2, freq = FALSE, breaks = 25)
+curve (dnorm_trunc(x, 4, 5), add = TRUE)
+
+# Questão 4
+
+# Antes de começar a questão, vamos definir uma função para a densidade e para a
+# acumulada da NIG (a, b, p)
+
+nucleo_gig <- function(x, a, b, p){
+  
+  f = x^(p-1)*exp(-1*(a*x + b/x)/2)
+  f[x <= 0] = 0
+  
+  return(f)
+}
+
+constante_c <- function(a, b, p){
+  integral = integrate (nucleo_gig, 
+                        lower = 0, 
+                        upper = Inf,
+                        a = a,
+                        b = b,
+                        p = p
+                        )$value
+  return(1/integral)
+}
+
+dgig <- function(x, a, b, p){
+  
+  nucleo = nucleo_gig(x = x, a = a, b = b, p = p)
+  c_1 = constante_c (a = a, b = b, p = p)
+  
+  return(c_1*nucleo)
+}
+
+pgig <- function(x, a, b, p){
+  
+  c_1 = constante_c(a = a, b = b, p = p)
+  
+  integral = integrate (nucleo_gig,
+                         lower = 0,
+                         upper = x,
+                         a = a,
+                         b = b,
+                         p = p)$value
+  return(integral * c_1)
+}
+
+# Criando a densidade Cauchy Padrão truncada em (0, infinito)
+
+d_cauchy_trunc <- function(x){
+ f = 2 * dcauchy(x)
+ f[x <= 0] = 0
+ 
+ return (f)
+}
+
+integrate(d_cauchy_trunc, -Inf, Inf)$value
+
+# Agora podemos partir para as questões
+
+# como não foi especificado o valor n da primeira amostra, vamos fixar em n = 1000
+
+# Questão 3 - A
+
+# Utilize o método SIR para obter 1000 amostras da NIG(1, 2, -0.5) tomando 
+# como proposta uma Cauchy padrão truncada em (0, +∞).
+
+# i) amostramos da proposta Cauchy padrão truncada em (0, +∞)
+# vamos usar abs(rcauchy(n)) para isso
+
+n = 1000
+amostra1 = abs(rcauchy(n))
+
+# ii) geramos os pesos
+
+a1 = 1
+b1 = 2
+p1 = -0.5
+
+numerador = dgig(amostra1, a = a1, b = b1, p = p1) / d_cauchy_trunc(amostra1) 
+denominador = sum(numerador)
+pesos = numerador / denominador
+
+# iii) reamostramos de acordo com os pesos
+
+m = 1000
+
+reamostra = sample(amostra1, 
+                   size = m, 
+                   replace = TRUE,
+                   prob = pesos)
+
+hist1 = hist(reamostra, freq = FALSE, breaks = 25, ylim = c(0,0.7))
+curve (dgig(x, a = a1, b = b1, p = p1), add = TRUE)
+
+# Questão 3 - B
+
+# Utilize o método da rejeição para obter 1000 amostras da NIG(1, 2, -0.5) tomando
+# como proposta uma Cauchy padrão truncada em (0, +∞).
+
+# Precisamos achar a razão A primeiro
+
+a2 = 1
+b2 = 2
+p2 = -0.5
+
+A = max(dgig(x, a2, b2, p2) / d_cauchy_trunc(x), na.rm = TRUE)
+A
+
+n = 1000
+
+n_aceita = 0
+
+x = rep(0, 1000)
+
+while (n_aceita < n){
+  theta = abs(rcauchy(1))
+  R = dgig(theta, a2, b2, p2) / (A * d_cauchy_trunc(theta))
+  u = runif(1)
+  if ( u < R){
+    n_aceita = n_aceita + 1
+    x[n_aceita] = theta
+  }
+}
+
+hist2 = hist(x, freq = FALSE, breaks = 25, ylim = c(0,0.7))
+curve (dgig(x, a = a1, b = b1, p = p1), add = TRUE)
+
+# (c) Compare os histogramas dos itens (a) e (b) com a densidade da NIG(1, 2, -0.5).
+# Será preciso avaliar a integral que define a constante normalizdora C. Você pode
+# usar a função integrate do R ou algum método como trapézios, Simpson etc da
+# sua preferência. Comente comparando os tempos computacionais dos dois métodos
+# desenvolvidos em (a) e (b).
+
+plot(hist1, freq = FALSE, ylim = c(0, 0.7))
+curve (dgig(x, a = a1, b = b1, p = p1), add = TRUE)
+
+plot(hist2, freq = FALSE, ylim = c(0, 0.7))
+curve (dgig(x, a = a1, b = b1, p = p1), add = TRUE)
+
+# Questão 5
+
+# Esta questão explora a utilização do método do Slice Sampler para simular 
+# da distribuição Gama(a, b).
